@@ -22,19 +22,30 @@ V4_DEPTH_MAP = [0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3, 0, 1, 2, 3, 4, 5, 6, 7]
 
 
 def _copy_shared(old: V5Model, new: V5Model, rename) -> Dict[str, str]:
-    """Copy every new parameter / buffer whose source (rename(name) -> old name or None) exists with the same shape. Returns {new name: old name}."""
-    osd = old.state_dict(); src = {}
+    """Copy every new parameter / buffer whose source (rename(name) -> old name or None) exists with the same shape. Returns {new name: old name}.
+    A copy that would change dtype (a mixed-precision old model whose fp32 tensors land in a model cast to one dtype) is refused: copy_ would round
+    silently."""
+    osd = old.state_dict(); src = {}; cast = []
     with torch.no_grad():
         for n, t in new.state_dict().items():
             o = rename(n)
             if o is not None and o in osd and tuple(osd[o].shape) == tuple(t.shape):
+                if osd[o].dtype != t.dtype:
+                    cast.append(f"{n}: {osd[o].dtype} -> {t.dtype}"); continue
                 t.copy_(osd[o]); src[n] = o
+    if cast:
+        raise RuntimeError(f"{len(cast)} copied tensor(s) would change dtype (keep the old model's per-tensor dtypes): {cast[:5]}")
     return src
+
+
+def _like(old: V5Model) -> dict:
+    """Device and dtype of the old model's first parameter, for the new model (a GPU old model must not get a CPU new one)."""
+    p = next(old.parameters()); return {"device": p.device, "dtype": p.dtype}
 
 
 def upcycle(old: V5Model, rows, lens, moe: MoEConfig, epsilon: float = 0.1, perturb_rel: float = 0.01, seed: int = 0) -> Tuple[V5Model, dict]:
     if old.cfg.ffn != "dense": raise ValueError("upcycle needs a dense model")
-    new = V5Model(dataclasses.replace(old.cfg, ffn="moe", moe=moe), rows, lens).to(next(old.parameters()).dtype)
+    new = V5Model(dataclasses.replace(old.cfg, ffn="moe", moe=moe), rows, lens).to(**_like(old))
     src = _copy_shared(old, new, lambda n: n)
     for i, (bo, bn) in enumerate(zip(old.blocks, new.blocks)):
         f = bo.mlp_block.sublayer.ffn; m = bn.mlp_block.sublayer.ffn
@@ -52,7 +63,7 @@ def grow(old: V5Model, rows, lens, mapping: List[int] = V4_DEPTH_MAP, identity_g
     cfg = dataclasses.replace(old.cfg, pattern="".join(old.cfg.pattern[j] for j in mapping), kegram_layers=tuple(first[j] for j in old.cfg.kegram_layers),
                               depth_gate_layers=tuple(copies) if identity_gate else (),
                               kegram_scale_depth=old.cfg.kegram_scale_depth or len(old.cfg.pattern))     # KE-gram scale stays at the seed depth (harness X26)
-    new = V5Model(cfg, rows, lens).to(next(old.parameters()).dtype)
+    new = V5Model(cfg, rows, lens).to(**_like(old))
     def rename(n):
         if n.startswith("blocks."):
             k, rest = n.split(".", 2)[1:]; return f"blocks.{mapping[int(k)]}.{rest}"
@@ -74,37 +85,58 @@ def _opt_state_by_name(model, opts) -> Dict[str, dict]:
     return out
 
 
+def _owner_by_name(model, opts) -> Dict[str, torch.optim.Optimizer]:
+    ids = {id(p): n for n, p in model.named_parameters()}; out = {}
+    for o in opts:
+        for g in o.param_groups:
+            for p in g["params"]:
+                if id(p) in ids: out[ids[id(p)]] = o
+    return out
+
+
 @torch.no_grad()
 def carry_optimizer(old_model, old_opts, new_model, new_opts, info: dict, mode: str = "copy") -> dict:
     """Puts the old optimizer state into the new optimizers by name. Parameters present in both stages (same name, not a depth COPY) keep their state; NEW parameters get
     a clone of their source's state with mode "copy" and nothing with "reset". Returns counts."""
     if mode not in ("copy", "reset"): raise ValueError("mode copy | reset")
     old = _opt_state_by_name(old_model, old_opts); pid = {n: p for n, p in new_model.named_parameters()}
-    newset = set(info["new"]); carried = copied = 0
+    old_owner = _owner_by_name(old_model, old_opts)
+    newset = set(info["new"]); carried = copied = 0; skipped = {"no_optimizer": 0, "other_optimizer": 0}
     clone = lambda st, f=None: {k: ((f(v) if f else v.clone()) if torch.is_tensor(v) and v.dim() > 0 else (v.clone() if torch.is_tensor(v) else v)) for k, v in st.items()}
     owner = {}
     for o in new_opts:
         for g in o.param_groups:
             for p in g["params"]: owner[id(p)] = o
-    def put(n, st):
-        p = pid[n]; owner[id(p)].state[p] = st
+    def put(n, st, src_name):
+        """Store `st` for new parameter n only where it fits: n has an optimizer (a frozen parameter has none) and that optimizer is of the same
+        class as the one that wrote `st` (a Muon {"buf"} state in AdamW makes AdamW.step raise KeyError)."""
+        p = pid[n]; o = owner.get(id(p))
+        if o is None:
+            skipped["no_optimizer"] += 1; return False
+        if src_name in old_owner and type(old_owner[src_name]) is not type(o):
+            skipped["other_optimizer"] += 1; return False
+        o.state[p] = st; return True
     for n, o in info["copied"].items():
         if n not in pid or o not in old: continue
         if n in newset:
-            if mode == "copy": put(n, clone(old[o])); copied += 1
+            if mode == "copy": copied += put(n, clone(old[o]), o)
         else:
-            put(n, clone(old[o])); carried += 1
+            carried += put(n, clone(old[o]), o)
     if info["kind"] == "upcycle" and mode == "copy":
         for i, (bo, bn) in enumerate(zip(old_model.blocks, new_model.blocks)):
             pre = f"blocks.{i}.mlp_block.sublayer.ffn."; f = bo.mlp_block.sublayer.ffn; m = bn.mlp_block.sublayer.ffn
             sg, su, sd = (old.get(pre + k + ".weight") for k in ("gate_proj", "up_proj", "down_proj"))
             if sg is None: continue
-            for a, s_ in (("shared_gate", sg), ("shared_up", su), ("shared_down", sd)): put(pre + a + ".weight", clone(s_)); copied += 1
+            for a, s_, k_ in (("shared_gate", sg, "gate_proj"), ("shared_up", su, "up_proj"), ("shared_down", sd, "down_proj")):
+                copied += put(pre + a + ".weight", clone(s_), pre + k_ + ".weight")
             if "buf" in sg:
                 n_split = f.gate_proj.weight.shape[0] // m.cfg.d_hidden
                 halves = split_dense_ffn(sg["buf"].float(), su["buf"].float(), sd["buf"].float(), n_split)
                 E = m.cfg.num_experts
-                for k, j in (("W_gate", 0), ("W_up", 1), ("W_down", 2)):
-                    buf = torch.stack([halves[e % n_split][j] * (info["epsilon"] if k == "W_down" else 1.0) for e in range(E)]).to(getattr(m, k).dtype)
-                    put(pre + k, {"buf": buf}); copied += 1
-    return {"mode": mode, "carried_unchanged": carried, "copied_to_new": copied, "new_params": len(newset)}
+                for k, j, s_ in (("W_gate", 0, "gate_proj"), ("W_up", 1, "up_proj"), ("W_down", 2, "down_proj")):
+                    # keep the momentum's own dtype (often fp32 on bf16 weights); a cast to the parameter dtype would round it
+                    buf = torch.stack([halves[e % n_split][j] * (info["epsilon"] if k == "W_down" else 1.0) for e in range(E)]).to(
+                        device=getattr(m, k).device, dtype=sg["buf"].dtype)
+                    copied += put(pre + k, {"buf": buf}, pre + s_ + ".weight")
+    return {"mode": mode, "carried_unchanged": carried, "copied_to_new": copied, "new_params": len(newset),
+            "skipped_no_optimizer": skipped["no_optimizer"], "skipped_other_optimizer": skipped["other_optimizer"]}

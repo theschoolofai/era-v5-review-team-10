@@ -9,10 +9,13 @@ SIGTERM: `install_sigterm` sets a flag the training loop polls; the loop saves a
 """
 from __future__ import annotations
 
+import math
 import signal
 from typing import Optional
 
 import torch
+
+EXIT_RETRY = 75  # the exit code the module docstring names: Slurm / the queue requeues the job
 
 
 class RunState:
@@ -25,8 +28,13 @@ class RunState:
         return {"loader": self.loader.state_dict(), "lr_peaks": self.peaks.state_dict()}
 
     def load_state_dict(self, st: dict) -> None:
+        before = self.loader.state_dict()                    # a failed peaks load must not leave the loader moved (half restored)
         self.loader.load_state_dict(st["loader"])            # raises ValueError on another manifest (the library turns it into DataManifestError)
-        self.peaks.load_state_dict(st["lr_peaks"], config_peaks=self.config_peaks)
+        try:
+            self.peaks.load_state_dict(st["lr_peaks"], config_peaks=self.config_peaks)
+        except BaseException:
+            self.loader.load_state_dict(before)
+            raise
 
     def next_batch_id(self):
         return self.loader.next_batch_id()
@@ -43,13 +51,27 @@ def optimizer_list(opt) -> list:
     return [o for _, o in opt.named]
 
 
+def _plain(v):
+    """A param-group value as a plain Python value: a tensor hyperparameter (torch allows lr=tensor) is read by value,
+    so the gate compares numbers and its output can be logged as JSON."""
+    if torch.is_tensor(v):
+        return v.item() if v.dim() == 0 else v.tolist()
+    return list(v) if isinstance(v, tuple) else v
+
+
 def group_scalars(opt) -> list:
-    """Every non-tensor value of every param group, in order (the scalar-restore gate compares these)."""
+    """Every hyperparameter of every param group, in order (the scalar-restore gate compares these); tensors by value."""
     out = []
     for o in optimizer_list(opt):
         for pg in o.param_groups:
-            out.append({k: (list(v) if isinstance(v, tuple) else v) for k, v in pg.items() if k != "params"})
+            out.append({k: _plain(v) for k, v in pg.items() if k != "params"})
     return out
+
+
+def _same(a, b) -> bool:
+    if isinstance(a, float) and isinstance(b, float) and math.isnan(a) and math.isnan(b):
+        return True
+    return a == b
 
 
 def scalar_gate(before: list, after: list) -> list:
@@ -59,7 +81,7 @@ def scalar_gate(before: list, after: list) -> list:
         return [f"group count {len(before)} vs {len(after)}"]
     for i, (a, b) in enumerate(zip(before, after)):
         for k in sorted(set(a) | set(b)):
-            if a.get(k, "<missing>") != b.get(k, "<missing>"):
+            if not _same(a.get(k, "<missing>"), b.get(k, "<missing>")):
                 problems.append(f"group {a.get('name', i)} key {k}: saved {a.get(k, '<missing>')} restored {b.get(k, '<missing>')}")
     return problems
 
@@ -67,12 +89,19 @@ def scalar_gate(before: list, after: list) -> list:
 class SigtermFlag:
     def __init__(self):
         self.requested = False
+        self.previous = None
 
     def _handler(self, signum, frame):
         self.requested = True
 
+    def restore(self) -> None:
+        """Put back the SIGTERM handler that was there before install_sigterm (tests, a second trainer in-process)."""
+        if self.previous is not None:
+            signal.signal(signal.SIGTERM, self.previous)
+
 
 def install_sigterm(flag: Optional[SigtermFlag] = None) -> SigtermFlag:
+    """Main thread only (signal.signal raises ValueError elsewhere)."""
     flag = flag or SigtermFlag()
-    signal.signal(signal.SIGTERM, flag._handler)
+    flag.previous = signal.signal(signal.SIGTERM, flag._handler)
     return flag
