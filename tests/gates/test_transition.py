@@ -119,3 +119,40 @@ def test_upcycle_routed_down_momentum_is_scaled_by_epsilon():
     d_old = oo[0].state[old.blocks[0].mlp_block.sublayer.ffn.down_proj.weight]["buf"]
     w_down = new.blocks[0].mlp_block.sublayer.ffn.W_down
     assert torch.allclose(no[0].state[w_down]["buf"][0].float(), d_old[:, :8] * 0.1, rtol=1e-2, atol=1e-3)  # dtype aside
+
+
+# --- the README's edge cases: empty input, length one, the largest id ---------------------------------------------
+
+def test_empty_optimizer_state_carries_nothing_and_does_not_fail():
+    old = _dense(2); oo = _split_opts(old)                            # no step taken: every optimizer state is empty
+    new, info = T.grow(old, None, None, mapping=[0, 1, 0])
+    no = _split_opts(new)
+    r = T.carry_optimizer(old, oo, new, no, info, mode="copy")
+    assert (r["carried_unchanged"], r["copied_to_new"]) == (0, 0) and all(not o.state for o in no)
+
+
+def test_length_one_model_grows_by_copying_its_only_block():
+    old = _dense(1); oo = _split_opts(old); _train_one_step(old, oo)
+    new, info = T.grow(old, None, None, mapping=[0, 0])
+    assert len(new.blocks) == 2 and info["copies"] == [1]
+    assert torch.equal(new.blocks[1].attn.weight, old.blocks[0].attn.weight)
+    no = _split_opts(new); T.carry_optimizer(old, oo, new, no, info, mode="copy")
+    assert torch.equal(no[0].state[new.blocks[1].attn.weight]["buf"], oo[0].state[old.blocks[0].attn.weight]["buf"])
+
+
+def test_largest_block_id_of_the_v4_map_is_a_copy_of_the_last_old_block():
+    old = _dense(8); oo = _split_opts(old); _train_one_step(old, oo)
+    new, info = T.grow(old, None, None)                               # V4_DEPTH_MAP: 8 -> 20 blocks
+    assert len(new.blocks) == 20 and 19 in info["copies"] and T.V4_DEPTH_MAP[19] == 7
+    assert torch.equal(new.blocks[19].attn.weight, old.blocks[7].attn.weight)   # block 19: two-digit name, parsed right
+    assert torch.equal(new.blocks[7].attn.weight, old.blocks[7].attn.weight)    # the original stays where it was
+    no = _split_opts(new); T.carry_optimizer(old, oo, new, no, info, mode="copy")
+    s19 = no[0].state[new.blocks[19].attn.weight]["buf"]
+    assert torch.equal(s19, oo[0].state[old.blocks[7].attn.weight]["buf"])
+    assert s19.data_ptr() != no[0].state[new.blocks[7].attn.weight]["buf"].data_ptr()
+
+
+def test_a_mapping_with_an_id_past_the_last_block_is_refused():
+    old = _dense(2)
+    with pytest.raises(ValueError, match="every old block"):
+        T.grow(old, None, None, mapping=[0, 1, 2])
